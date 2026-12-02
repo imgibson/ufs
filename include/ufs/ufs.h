@@ -317,7 +317,7 @@ inline result_t create_folders(const TCHAR* root, std::span<const TCHAR* const> 
   try {
     std::basic_string<TCHAR, Traits, Allocator> path(root);
     if (!path.empty() && path.back() != _T('\\') && path.back() != _T('/')) path.push_back(_T('\\'));
-    const size_t prefix = path.size();
+    size_t prefix = path.size();
     for (const TCHAR* name : names) {
       path.resize(prefix);
       if (result_t result = create_folder(path.append(name).c_str()); !result) return result;
@@ -348,8 +348,8 @@ inline result_t read_file(const TCHAR* filename, std::vector<char, Allocator>& o
     return { ERROR_INVALID_DATA };
   }
 
-  const uint64_t size = static_cast<uint64_t>(fileSize.QuadPart);
-  const size_t extra = nullTerminate ? 1 : 0;
+  uint64_t size = static_cast<uint64_t>(fileSize.QuadPart);
+  size_t extra = nullTerminate ? 1 : 0;
 
   if (size > out.max_size() - extra) {
     std::ignore = ::CloseHandle(file);
@@ -832,7 +832,7 @@ inline result_t create_folders(const char* root, std::span<const char* const> na
   try {
     std::basic_string<char, Traits, Allocator> path(root);
     if (!path.empty() && path.back() != '/') path.push_back('/');
-    const size_t prefix = path.size();
+    size_t prefix = path.size();
     for (const char* name : names) {
       path.resize(prefix);
       path += name;
@@ -905,8 +905,8 @@ inline result_t read_file(const char* filename, std::vector<char, Allocator>& ou
     return { EINVAL };
   }
 
-  const uint64_t size = static_cast<uint64_t>(st.st_size);
-  const size_t extra = nullTerminate ? 1 : 0;
+  uint64_t size = static_cast<uint64_t>(st.st_size);
+  size_t extra = nullTerminate ? 1 : 0;
 
   if (size > out.max_size() - extra) {
     std::ignore = ::close(fd);
@@ -929,7 +929,7 @@ inline result_t read_file(const char* filename, std::vector<char, Allocator>& ou
   int retries = 0;
   while (remaining > 0) {
     constexpr size_t kMaxChunkSize = 0x40000000;
-    const size_t chunkSize = (std::min)(remaining, kMaxChunkSize);
+    size_t chunkSize = (std::min)(remaining, kMaxChunkSize);
 
     ssize_t bytesRead = ::read(fd, dst, chunkSize);
     if (bytesRead < 0 && errno == EINTR && retries++ < 5) continue;
@@ -1085,7 +1085,6 @@ inline result_t visit_folders(const char* path, FolderFunc onFolder, bool recurs
         return { EIO };
       }
     }
-
     return { 0 };
   } catch (const std::bad_alloc&) {
     return { ENOMEM };
@@ -1123,7 +1122,7 @@ inline result_t visit_files(const char* path, FileFunc onFile, bool visitFolders
           errno = 0;
           struct dirent* entry = ::readdir(dir);
           if (!entry) {
-            const int err = errno;
+            int err = errno;
             std::ignore = ::closedir(dir);
             if (err != 0) return { err };
             break;
@@ -1161,7 +1160,6 @@ inline result_t visit_files(const char* path, FileFunc onFile, bool visitFolders
         return { EIO };
       }
     }
-
     return { 0 };
   } catch (const std::bad_alloc&) {
     return { ENOMEM };
