@@ -305,22 +305,26 @@ inline result_t create_folder(const TCHAR* path, bool* created = nullptr) noexce
   return { ERROR_SUCCESS };
 }
 
-inline result_t create_folders(std::span<const TCHAR* const> paths) noexcept {
+inline result_t create_folders(std::span<const TCHAR* const> paths, uint32_t* folders_created = nullptr) noexcept {
   for (const TCHAR* path : paths) {
-    if (result_t result = create_folder(path); !result) return result;
+    bool created = false;
+    if (result_t result = create_folder(path, &created); !result) return result;
+    if (folders_created && created) ++(*folders_created);
   }
   return { ERROR_SUCCESS };
 }
 
 template <typename Traits = std::char_traits<TCHAR>, typename Allocator = std::allocator<TCHAR>>
-inline result_t create_folders(const TCHAR* root, std::span<const TCHAR* const> names) noexcept {
+inline result_t create_folders(const TCHAR* root, std::span<const TCHAR* const> names, uint32_t* folders_created = nullptr) noexcept {
   try {
     std::basic_string<TCHAR, Traits, Allocator> path(root);
     if (!path.empty() && path.back() != _T('\\') && path.back() != _T('/')) path.push_back(_T('\\'));
     size_t prefix = path.size();
     for (const TCHAR* name : names) {
       path.resize(prefix);
-      if (result_t result = create_folder(path.append(name).c_str()); !result) return result;
+      bool created = false;
+      if (result_t result = create_folder(path.append(name).c_str(), &created); !result) return result;
+      if (folders_created && created) ++(*folders_created);
     }
     return { ERROR_SUCCESS };
   } catch (const std::bad_alloc&) {
@@ -747,7 +751,7 @@ inline result_t move_file(const char* source, const char* target) noexcept {
   return { ::renameat2(AT_FDCWD, source, AT_FDCWD, target, RENAME_NOREPLACE) == 0 ? 0 : errno };
 }
 
-inline result_t copy_file(const char* source, const char* target, int mode = 0644) noexcept {
+inline result_t copy_file(const char* source, const char* target, int mode = 0664) noexcept {
   int src = ::open(source, O_RDONLY);
   if (src < 0) return { errno };
 
@@ -804,7 +808,7 @@ inline result_t copy_file(const char* source, const char* target, int mode = 064
   return { 0 };
 }
 
-inline result_t create_folder(const char* path, bool* created = nullptr, int mode = 0755) noexcept {
+inline result_t create_folder(const char* path, bool* created = nullptr, int mode = 0775) noexcept {
   if (::mkdir(path, mode) == 0) {
     if (created) *created = true;
   } else {
@@ -820,23 +824,26 @@ inline result_t create_folder(const char* path, bool* created = nullptr, int mod
   return { 0 };
 }
 
-inline result_t create_folders(std::span<const char* const> paths, int mode = 0755) noexcept {
+inline result_t create_folders(std::span<const char* const> paths, uint32_t folders_created = nullptr, int mode = 0775) noexcept {
   for (const char* path : paths) {
-    if (result_t result = create_folder(path, nullptr, mode); !result) return result;
+    bool created = false;
+    if (result_t result = create_folder(path, &created, mode); !result) return result;
+    if (folders_created && created) ++(*folders_created);
   }
   return { 0 };
 }
 
 template <typename Traits = std::char_traits<char>, typename Allocator = std::allocator<char>>
-inline result_t create_folders(const char* root, std::span<const char* const> names, int mode = 0755) noexcept {
+inline result_t create_folders(const char* root, std::span<const char* const> names, uint32_t folders_created = nullptr, int mode = 0775) noexcept {
   try {
     std::basic_string<char, Traits, Allocator> path(root);
     if (!path.empty() && path.back() != '/') path.push_back('/');
     size_t prefix = path.size();
     for (const char* name : names) {
       path.resize(prefix);
-      path += name;
-      if (result_t result = create_folder(path.c_str(), nullptr, mode); !result) return result;
+      bool created = false;
+      if (result_t result = create_folder(path.append(name).c_str(), &created, mode); !result) return result;
+      if (folders_created && created) ++(*folders_created);
     }
     return { 0 };
   } catch (const std::bad_alloc&) {
@@ -952,7 +959,7 @@ inline result_t read_file(const char* filename, std::vector<char, Allocator>& ou
   return { 0 };
 }
 
-inline result_t write_file(const char* filename, std::span<const char> data, int mode = 0644) noexcept {
+inline result_t write_file(const char* filename, std::span<const char> data, int mode = 0664) noexcept {
   int fd = ::open(filename, O_WRONLY | O_CREAT | O_EXCL, mode);
   if (fd < 0) return { errno };
 
