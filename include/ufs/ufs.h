@@ -168,7 +168,9 @@ inline result_t delete_all(const TCHAR* path, uint32_t* folders_deleted = nullpt
       return { ERROR_SUCCESS };
     }
 
-    std::vector<std::pair<std::basic_string<TCHAR, Traits, Allocator>, bool>> stack;
+    using EntryType = std::pair<std::basic_string<TCHAR, Traits, Allocator>, bool>;
+    using VectorAllocator = typename std::allocator_traits<Allocator>::template rebind_alloc<EntryType>;
+    std::vector<EntryType, VectorAllocator> stack;
     bool recurse = (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 || (data.dwReserved0 != IO_REPARSE_TAG_SYMLINK && data.dwReserved0 != IO_REPARSE_TAG_MOUNT_POINT);
     stack.push_back({ path, recurse });
 
@@ -481,7 +483,9 @@ inline result_t visit_folders(const TCHAR* path, FolderFunc onFolder, bool recur
   if (!can_recurse(data)) return { ERROR_SUCCESS };
 
   try {
-    std::vector<std::basic_string<TCHAR, Traits, Allocator>> stack;
+    using EntryType = std::basic_string<TCHAR, Traits, Allocator>;
+    using VectorAllocator = typename std::allocator_traits<Allocator>::template rebind_alloc<EntryType>;
+    std::vector<EntryType, VectorAllocator> stack;
     std::basic_string<TCHAR, Traits, Allocator> initial(path);
     initial.push_back(_T('\\'));
     stack.push_back(std::move(initial));
@@ -553,7 +557,9 @@ inline result_t visit_files(const TCHAR* path, FileFunc onFile, bool recurseFold
   if (!can_recurse(data)) return { ERROR_SUCCESS };
 
   try {
-    std::vector<std::basic_string<TCHAR, Traits, Allocator>> stack;
+    using EntryType = std::basic_string<TCHAR, Traits, Allocator>;
+    using VectorAllocator = typename std::allocator_traits<Allocator>::template rebind_alloc<EntryType>;
+    std::vector<EntryType, VectorAllocator> stack;
     std::basic_string<TCHAR, Traits, Allocator> initial(path);
     initial.push_back(_T('\\'));
     stack.push_back(std::move(initial));
@@ -670,7 +676,9 @@ inline result_t delete_all(const char* path, uint32_t* folders_deleted = nullptr
       return { 0 };
     }
 
-    std::vector<std::pair<std::basic_string<char, Traits, Allocator>, bool>> stack;
+    using EntryType = std::pair<std::basic_string<char, Traits, Allocator>, bool>;
+    using VectorAllocator = typename std::allocator_traits<Allocator>::template rebind_alloc<EntryType>;
+    std::vector<EntryType, VectorAllocator> stack;
     stack.push_back({ path, true });
 
     while (!stack.empty()) {
@@ -1034,7 +1042,9 @@ inline result_t visit_folders(const char* path, FolderFunc onFolder, bool recurs
   if (!S_ISDIR(st.st_mode)) return { 0 };
 
   try {
-    std::vector<std::basic_string<char, Traits, Allocator>> stack;
+    using EntryType = std::basic_string<char, Traits, Allocator>;
+    using VectorAllocator = typename std::allocator_traits<Allocator>::template rebind_alloc<EntryType>;
+    std::vector<EntryType, VectorAllocator> stack;
     std::basic_string<char, Traits, Allocator> initial(path);
     initial.push_back('/');
     stack.push_back(std::move(initial));
@@ -1110,7 +1120,9 @@ inline result_t visit_files(const char* path, FileFunc onFile, bool visitFolders
   if (!S_ISDIR(st.st_mode)) return { 0 };
 
   try {
-    std::vector<std::basic_string<char, Traits, Allocator>> stack;
+    using EntryType = std::basic_string<char, Traits, Allocator>;
+    using VectorAllocator = typename std::allocator_traits<Allocator>::template rebind_alloc<EntryType>;
+    std::vector<EntryType, VectorAllocator> stack;
     std::basic_string<char, Traits, Allocator> initial(path);
     initial.push_back('/');
     stack.push_back(std::move(initial));
