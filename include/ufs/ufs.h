@@ -146,6 +146,97 @@ inline result_t delete_file(const TCHAR* filename) noexcept {
   return { ::DeleteFile(filename) != 0 ? ERROR_SUCCESS : ::GetLastError() };
 }
 
+inline result_t delete_empty_folder_or_file(const TCHAR* path) noexcept {
+  DWORD attr = ::GetFileAttributes(path);
+  if (attr == INVALID_FILE_ATTRIBUTES) return { ::GetLastError() };
+  if ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0) return delete_empty_folder(path);
+  return delete_file(path);
+}
+
+template <typename Traits = std::char_traits<TCHAR>, typename Allocator = std::allocator<TCHAR>>
+inline result_t delete_all(const TCHAR* path, uint32_t* folders_deleted = nullptr, uint32_t* files_deleted = nullptr) noexcept {
+  WIN32_FIND_DATA data;
+  HANDLE handle = ::FindFirstFile(path, &data);
+  if (handle == INVALID_HANDLE_VALUE) return { ::GetLastError() };
+  std::ignore = ::FindClose(handle);
+
+  try {
+    if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+      result_t result = delete_file(path);
+      if (!result) return result;
+      if (files_deleted) ++(*files_deleted);
+      return { ERROR_SUCCESS };
+    }
+
+    std::vector<std::pair<std::basic_string<TCHAR, Traits, Allocator>, bool>> stack;
+    bool recurse = (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 || (data.dwReserved0 != IO_REPARSE_TAG_SYMLINK && data.dwReserved0 != IO_REPARSE_TAG_MOUNT_POINT);
+    stack.push_back({ path, recurse });
+
+    while (!stack.empty()) {
+      std::pair<std::basic_string<TCHAR, Traits, Allocator>, bool> current = std::move(stack.back());
+      stack.pop_back();
+
+      if (!current.second) {
+        result_t result = delete_empty_folder(current.first.c_str());
+        if (!result) return result;
+        if (folders_deleted) ++(*folders_deleted);
+        continue;
+      }
+
+      std::basic_string<TCHAR, Traits, Allocator> search(current.first);
+      if (!search.empty() && search.back() != _T('\\') && search.back() != _T('/')) {
+        search.push_back(_T('\\'));
+      }
+      search.push_back(_T('*'));
+
+      handle = ::FindFirstFileEx(search.c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+      if (handle == INVALID_HANDLE_VALUE) return { ::GetLastError() };
+
+      try {
+        stack.push_back({ current.first, false });
+        do {
+          const TCHAR* name = data.cFileName;
+          if (_tcscmp(name, _T(".")) == 0 || _tcscmp(name, _T("..")) == 0) continue;
+
+          std::basic_string<TCHAR, Traits, Allocator> child_path(current.first);
+          if (!child_path.empty() && child_path.back() != _T('\\') && child_path.back() != _T('/')) {
+            child_path.push_back(_T('\\'));
+          }
+          child_path.append(name);
+
+          if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            result_t result = delete_file(child_path.c_str());
+            if (!result) {
+              std::ignore = ::FindClose(handle);
+              return result;
+            }
+            if (files_deleted) ++(*files_deleted);
+            continue;
+          }
+
+          recurse = (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 || (data.dwReserved0 != IO_REPARSE_TAG_SYMLINK && data.dwReserved0 != IO_REPARSE_TAG_MOUNT_POINT);
+          stack.push_back({ std::move(child_path), recurse });
+        } while (::FindNextFile(handle, &data));
+
+        native_error_t error = ::GetLastError();
+        std::ignore = ::FindClose(handle);
+        if (error != ERROR_NO_MORE_FILES) return { error };
+      } catch (const std::bad_alloc&) {
+        std::ignore = ::FindClose(handle);
+        return { ERROR_OUTOFMEMORY };
+      } catch (...) {
+        std::ignore = ::FindClose(handle);
+        return { ERROR_UNIDENTIFIED_ERROR };
+      }
+    }
+    return { ERROR_SUCCESS };
+  } catch (const std::bad_alloc&) {
+    return { ERROR_OUTOFMEMORY };
+  } catch (...) {
+    return { ERROR_UNIDENTIFIED_ERROR };
+  }
+}
+
 inline result_t move_file(const TCHAR* source, const TCHAR* target) noexcept {
   return { ::MoveFileEx(source, target, MOVEFILE_COPY_ALLOWED) != 0 ? ERROR_SUCCESS : ::GetLastError() };
 }
@@ -370,89 +461,149 @@ inline result_t write_file_append(const TCHAR* filename, std::span<const char> d
 }
 
 template <typename FolderFunc, typename Traits = std::char_traits<TCHAR>, typename Allocator = std::allocator<TCHAR>>
-inline result_t visit_folders(const TCHAR* path, FolderFunc onFolder) noexcept {
-  native_error_t error;
+inline result_t visit_folders(const TCHAR* path, FolderFunc onFolder, bool recurseFolders = false) noexcept {
+  WIN32_FIND_DATA data;
+  HANDLE handle = ::FindFirstFile(path, &data);
+  if (handle == INVALID_HANDLE_VALUE) return { ::GetLastError() };
+  std::ignore = ::FindClose(handle);
+
+  if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) return { ERROR_SUCCESS };
+
+  auto can_recurse = [](const WIN32_FIND_DATA& fd) noexcept -> bool {
+    return (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 ||
+           (fd.dwReserved0 != IO_REPARSE_TAG_SYMLINK && fd.dwReserved0 != IO_REPARSE_TAG_MOUNT_POINT);
+  };
+
+  if (!can_recurse(data)) return { ERROR_SUCCESS };
+
   try {
-    std::basic_string<TCHAR, Traits, Allocator> search(path);
-    if (!search.empty() && search.back() != _T('\\') && search.back() != _T('/')) search.push_back(_T('\\'));
-    std::basic_string<TCHAR, Traits, Allocator> rootPath(search);
-    search.push_back(_T('*'));
+    std::vector<std::basic_string<TCHAR, Traits, Allocator>> stack;
+    std::basic_string<TCHAR, Traits, Allocator> initial(path);
+    initial.push_back(_T('\\'));
+    stack.push_back(std::move(initial));
 
-    WIN32_FIND_DATA data;
-    HANDLE handle = ::FindFirstFileEx(search.c_str(), FindExInfoBasic, &data, FindExSearchLimitToDirectories, nullptr, FIND_FIRST_EX_LARGE_FETCH);
-    if (handle == INVALID_HANDLE_VALUE) return { ::GetLastError() };
+    while (!stack.empty()) {
+      std::basic_string<TCHAR, Traits, Allocator> current = std::move(stack.back());
+      stack.pop_back();
 
-    try {
-      do {
-        const TCHAR* name = data.cFileName;
-        if (_tcscmp(name, _T(".")) == 0 || _tcscmp(name, _T("..")) == 0) continue;
+      std::basic_string<TCHAR, Traits, Allocator> search(current);
+      search.push_back(_T('*'));
 
-        if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 && !onFolder(rootPath.c_str(), name, &data)) {
-          std::ignore = ::FindClose(handle);
-          return { ERROR_CANCELLED };
-        }
-      } while (::FindNextFile(handle, &data));
-    } catch (const std::bad_alloc&) {
-      std::ignore = ::FindClose(handle);
-      return { ERROR_OUTOFMEMORY };
-    } catch (...) {
-      std::ignore = ::FindClose(handle);
-      return { ERROR_UNIDENTIFIED_ERROR };
+      handle = ::FindFirstFileEx(search.c_str(), FindExInfoBasic, &data, FindExSearchLimitToDirectories, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+      if (handle == INVALID_HANDLE_VALUE) return { ::GetLastError() };
+
+      try {
+        do {
+          const TCHAR* name = data.cFileName;
+          if (_tcscmp(name, _T(".")) == 0 || _tcscmp(name, _T("..")) == 0) continue;
+
+          if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+
+          if (!onFolder(current.c_str(), name, &data)) {
+            std::ignore = ::FindClose(handle);
+            return { ERROR_CANCELLED };
+          }
+
+          if (recurseFolders && can_recurse(data)) {
+            std::basic_string<TCHAR, Traits, Allocator> child_path(current);
+            child_path.append(name);
+            child_path.push_back(_T('\\'));
+            stack.push_back(std::move(child_path));
+          }
+        } while (::FindNextFile(handle, &data));
+
+        native_error_t error = ::GetLastError();
+        std::ignore = ::FindClose(handle);
+        if (error != ERROR_NO_MORE_FILES) return { error };
+      } catch (const std::bad_alloc&) {
+        std::ignore = ::FindClose(handle);
+        return { ERROR_OUTOFMEMORY };
+      } catch (...) {
+        std::ignore = ::FindClose(handle);
+        return { ERROR_UNIDENTIFIED_ERROR };
+      }
     }
-    error = ::GetLastError();
-    std::ignore = ::FindClose(handle);
+
+    return { ERROR_SUCCESS };
   } catch (const std::bad_alloc&) {
     return { ERROR_OUTOFMEMORY };
   } catch (...) {
     return { ERROR_UNIDENTIFIED_ERROR };
   }
-
-  if (error != ERROR_NO_MORE_FILES) return { error };
-  return { ERROR_SUCCESS };
 }
 
 template <typename FileFunc, typename Traits = std::char_traits<TCHAR>, typename Allocator = std::allocator<TCHAR>>
-inline result_t visit_files(const TCHAR* path, FileFunc onFile, bool skipFolders = true) noexcept {
-  native_error_t error;
+inline result_t visit_files(const TCHAR* path, FileFunc onFile, bool recurseFolders = false, bool visitFolders = true) noexcept {
+  WIN32_FIND_DATA data;
+  HANDLE handle = ::FindFirstFile(path, &data);
+  if (handle == INVALID_HANDLE_VALUE) return { ::GetLastError() };
+  std::ignore = ::FindClose(handle);
+
+  if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) return { ERROR_SUCCESS };
+
+  auto can_recurse = [](const WIN32_FIND_DATA& fd) noexcept -> bool {
+    return (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 ||
+           (fd.dwReserved0 != IO_REPARSE_TAG_SYMLINK && fd.dwReserved0 != IO_REPARSE_TAG_MOUNT_POINT);
+  };
+
+  if (!can_recurse(data)) return { ERROR_SUCCESS };
+
   try {
-    std::basic_string<TCHAR, Traits, Allocator> search(path);
-    if (!search.empty() && search.back() != _T('\\') && search.back() != _T('/')) search.push_back(_T('\\'));
-    std::basic_string<TCHAR, Traits, Allocator> rootPath(search);
-    search.push_back(_T('*'));
+    std::vector<std::basic_string<TCHAR, Traits, Allocator>> stack;
+    std::basic_string<TCHAR, Traits, Allocator> initial(path);
+    initial.push_back(_T('\\'));
+    stack.push_back(std::move(initial));
 
-    WIN32_FIND_DATA data;
-    HANDLE handle = ::FindFirstFileEx(search.c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
-    if (handle == INVALID_HANDLE_VALUE) return { ::GetLastError() };
+    while (!stack.empty()) {
+      std::basic_string<TCHAR, Traits, Allocator> current = std::move(stack.back());
+      stack.pop_back();
 
-    try {
-      do {
-        const TCHAR* name = data.cFileName;
-        if (_tcscmp(name, _T(".")) == 0 || _tcscmp(name, _T("..")) == 0) continue;
+      std::basic_string<TCHAR, Traits, Allocator> search(current);
+      search.push_back(_T('*'));
 
-        if ((!skipFolders || (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) && !onFile(rootPath.c_str(), name, &data)) {
-          std::ignore = ::FindClose(handle);
-          return { ERROR_CANCELLED };
-        }
-      } while (::FindNextFile(handle, &data));
-    } catch (const std::bad_alloc&) {
-      std::ignore = ::FindClose(handle);
-      return { ERROR_OUTOFMEMORY };
-    } catch (...) {
-      std::ignore = ::FindClose(handle);
-      return { ERROR_UNIDENTIFIED_ERROR };
+      handle = ::FindFirstFileEx(search.c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+      if (handle == INVALID_HANDLE_VALUE) return { ::GetLastError() };
+
+      try {
+        do {
+          const TCHAR* name = data.cFileName;
+          if (_tcscmp(name, _T(".")) == 0 || _tcscmp(name, _T("..")) == 0) continue;
+
+          bool is_folder = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+
+          if ((visitFolders || !is_folder) && !onFile(current.c_str(), name, &data)) {
+            std::ignore = ::FindClose(handle);
+            return { ERROR_CANCELLED };
+          }
+
+          if (is_folder && recurseFolders && can_recurse(data)) {
+            std::basic_string<TCHAR, Traits, Allocator> child_path(current);
+            child_path.append(name);
+            child_path.push_back(_T('\\'));
+            stack.push_back(std::move(child_path));
+          }
+        } while (::FindNextFile(handle, &data));
+
+        native_error_t error = ::GetLastError();
+        std::ignore = ::FindClose(handle);
+        if (error != ERROR_NO_MORE_FILES) return { error };
+      } catch (const std::bad_alloc&) {
+        std::ignore = ::FindClose(handle);
+        return { ERROR_OUTOFMEMORY };
+      } catch (...) {
+        std::ignore = ::FindClose(handle);
+        return { ERROR_UNIDENTIFIED_ERROR };
+      }
     }
-    error = ::GetLastError();
-    std::ignore = ::FindClose(handle);
+
+    return { ERROR_SUCCESS };
   } catch (const std::bad_alloc&) {
     return { ERROR_OUTOFMEMORY };
   } catch (...) {
     return { ERROR_UNIDENTIFIED_ERROR };
   }
-
-  if (error != ERROR_NO_MORE_FILES) return { error };
-  return { ERROR_SUCCESS };
 }
-#else
+#elif defined(__linux__)
 inline result_t get_file_info(const char* filename, file_info_t& info) noexcept {
   struct stat st;
   if (::lstat(filename, &st) != 0) return { errno };
@@ -491,6 +642,105 @@ inline result_t delete_empty_folder(const char* path) noexcept {
 
 inline result_t delete_file(const char* filename) noexcept {
   return { ::unlink(filename) == 0 ? 0 : errno };
+}
+
+inline result_t delete_empty_folder_or_file(const char* path) noexcept {
+  struct stat st{};
+  if (::lstat(path, &st) != 0) return { errno };
+  if (S_ISDIR(st.st_mode)) return delete_empty_folder(path);
+  return delete_file(path);
+}
+
+template <typename Traits = std::char_traits<char>, typename Allocator = std::allocator<char>>
+inline result_t delete_all(const char* path, uint32_t* folders_deleted = nullptr, uint32_t* files_deleted = nullptr) noexcept {
+  if (!path || !*path || path[std::strlen(path) - 1] == '/') return { EINVAL };
+
+  struct stat st{};
+  if (::lstat(path, &st) != 0) return { errno };
+
+  try {
+    if (!S_ISDIR(st.st_mode)) {
+      result_t result = delete_file(path);
+      if (!result) return result;
+      if (files_deleted) ++(*files_deleted);
+      return { 0 };
+    }
+
+    std::vector<std::pair<std::basic_string<char, Traits, Allocator>, bool>> stack;
+    stack.push_back({ path, true });
+
+    while (!stack.empty()) {
+      std::pair<std::basic_string<char, Traits, Allocator>, bool> current = std::move(stack.back());
+      stack.pop_back();
+
+      if (!current.second) {
+        result_t result = delete_empty_folder(current.first.c_str());
+        if (!result) return result;
+        if (folders_deleted) ++(*folders_deleted);
+        continue;
+      }
+
+      DIR* dir = ::opendir(current.first.c_str());
+      if (!dir) return { errno };
+
+      try {
+        stack.push_back({ current.first, false });
+
+        while (true) {
+          errno = 0;
+          struct dirent* entry = ::readdir(dir);
+          if (!entry) {
+            int err = errno;
+            std::ignore = ::closedir(dir);
+            if (err != 0) return { err };
+            break;
+          }
+
+          const char* name = entry->d_name;
+          if (std::strcmp(name, ".") == 0 || std::strcmp(name, "..") == 0) continue;
+
+          std::basic_string<char, Traits, Allocator> child_path(current.first);
+          child_path.push_back('/');
+          child_path.append(name);
+
+          bool is_dir = false;
+          if (entry->d_type != DT_UNKNOWN) {
+            is_dir = (entry->d_type == DT_DIR);
+          } else {
+            if (::lstat(child_path.c_str(), &st) != 0) {
+              int err = errno;
+              std::ignore = ::closedir(dir);
+              return { err };
+            }
+            is_dir = S_ISDIR(st.st_mode);
+          }
+
+          if (!is_dir) {
+            result_t result = delete_file(child_path.c_str());
+            if (!result) {
+              std::ignore = ::closedir(dir);
+              return result;
+            }
+            if (files_deleted) ++(*files_deleted);
+            continue;
+          }
+
+          stack.push_back({ std::move(child_path), true });
+        }
+      } catch (const std::bad_alloc&) {
+        std::ignore = ::closedir(dir);
+        return { ENOMEM };
+      } catch (...) {
+        std::ignore = ::closedir(dir);
+        return { EIO };
+      }
+    }
+    return { 0 };
+  } catch (const std::bad_alloc&) {
+    return { ENOMEM };
+  } catch (...) {
+    return { EIO };
+  }
 }
 
 inline result_t move_file(const char* source, const char* target) noexcept {
@@ -768,83 +1018,156 @@ inline result_t write_file_append(const char* filename, std::span<const char> da
 }
 
 template <typename FolderFunc, typename Traits = std::char_traits<char>, typename Allocator = std::allocator<char>>
-inline result_t visit_folders(const char* path, FolderFunc onFolder) noexcept {
-  DIR* dir = ::opendir(path);
-  if (!dir) return { errno };
+inline result_t visit_folders(const char* path, FolderFunc onFolder, bool recurseFolders = false) noexcept {
+  if (!path || !*path || path[std::strlen(path) - 1] == '/') return { EINVAL };
 
-  native_error_t error = 0;
+  struct stat st{};
+  if (::lstat(path, &st) != 0) return { errno };
+
+  if (!S_ISDIR(st.st_mode)) return { 0 };
+
   try {
-    std::basic_string<char, Traits, Allocator> rootPath(path);
-    if (!rootPath.empty() && rootPath.back() != '/') rootPath.push_back('/');
-    while (true) {
-      errno = 0;
-      struct dirent* entry = ::readdir(dir);
-      if (!entry) {
-        error = errno;
-        break;
-      }
+    std::vector<std::basic_string<char, Traits, Allocator>> stack;
+    std::basic_string<char, Traits, Allocator> initial(path);
+    initial.push_back('/');
+    stack.push_back(std::move(initial));
 
-      const char* name = entry->d_name;
-      if (std::strcmp(name, ".") == 0 || std::strcmp(name, "..") == 0) continue;
+    while (!stack.empty()) {
+      std::basic_string<char, Traits, Allocator> current = std::move(stack.back());
+      stack.pop_back();
 
-      struct stat st;
-      if (::fstatat(::dirfd(dir), name, &st, 0) != 0 && ::fstatat(::dirfd(dir), name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-        error = errno;
-        break;
-      }
+      DIR* dir = ::opendir(current.c_str());
+      if (!dir) return { errno };
 
-      if (S_ISDIR(st.st_mode) && !onFolder(rootPath.c_str(), name, &st)) {
-        error = ECANCELED;
-        break;
+      int dfd = ::dirfd(dir);
+
+      try {
+        while (true) {
+          errno = 0;
+          struct dirent* entry = ::readdir(dir);
+          if (!entry) {
+            int err = errno;
+            std::ignore = ::closedir(dir);
+            if (err != 0) return { err };
+            break;
+          }
+
+          const char* name = entry->d_name;
+          if (std::strcmp(name, ".") == 0 || std::strcmp(name, "..") == 0) continue;
+
+          if (entry->d_type != DT_UNKNOWN && entry->d_type != DT_DIR) continue;
+
+          if (::fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            int err = errno;
+            std::ignore = ::closedir(dir);
+            return { err };
+          }
+
+          if (!S_ISDIR(st.st_mode)) continue;
+
+          if (!onFolder(current.c_str(), name, &st)) {
+            std::ignore = ::closedir(dir);
+            return { ECANCELED };
+          }
+
+          if (recurseFolders) {
+            std::basic_string<char, Traits, Allocator> child_path(current);
+            child_path.append(name);
+            child_path.push_back('/');
+            stack.push_back(std::move(child_path));
+          }
+        }
+      } catch (const std::bad_alloc&) {
+        std::ignore = ::closedir(dir);
+        return { ENOMEM };
+      } catch (...) {
+        std::ignore = ::closedir(dir);
+        return { EIO };
       }
     }
+
+    return { 0 };
   } catch (const std::bad_alloc&) {
-    error = ENOMEM;
+    return { ENOMEM };
   } catch (...) {
-    error = EIO;
+    return { EIO };
   }
-  std::ignore = ::closedir(dir);
-  return { error };
 }
 
 template <typename FileFunc, typename Traits = std::char_traits<char>, typename Allocator = std::allocator<char>>
-inline result_t visit_files(const char* path, FileFunc onFile, bool skipFolders = true) noexcept {
-  DIR* dir = ::opendir(path);
-  if (!dir) return { errno };
+inline result_t visit_files(const char* path, FileFunc onFile, bool visitFolders = true, bool recurseFolders = false) noexcept {
+  if (!path || !*path || path[std::strlen(path) - 1] == '/') return { EINVAL };
 
-  native_error_t error = 0;
+  struct stat st{};
+  if (::lstat(path, &st) != 0) return { errno };
+
+  if (!S_ISDIR(st.st_mode)) return { 0 };
+
   try {
-    std::basic_string<char, Traits, Allocator> rootPath(path);
-    if (!rootPath.empty() && rootPath.back() != '/') rootPath.push_back('/');
-    while (true) {
-      errno = 0;
-      struct dirent* entry = ::readdir(dir);
-      if (!entry) {
-        error = errno;
-        break;
-      }
+    std::vector<std::basic_string<char, Traits, Allocator>> stack;
+    std::basic_string<char, Traits, Allocator> initial(path);
+    initial.push_back('/');
+    stack.push_back(std::move(initial));
 
-      const char* name = entry->d_name;
-      if (std::strcmp(name, ".") == 0 || std::strcmp(name, "..") == 0) continue;
+    while (!stack.empty()) {
+      std::basic_string<char, Traits, Allocator> current = std::move(stack.back());
+      stack.pop_back();
 
-      struct stat st;
-      if (::fstatat(::dirfd(dir), name, &st, 0) != 0 && ::fstatat(::dirfd(dir), name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-        error = errno;
-        break;
-      }
+      DIR* dir = ::opendir(current.c_str());
+      if (!dir) return { errno };
 
-      if ((!skipFolders || !S_ISDIR(st.st_mode)) && !onFile(rootPath.c_str(), name, &st)) {
-        error = ECANCELED;
-        break;
+      int dfd = ::dirfd(dir);
+
+      try {
+        while (true) {
+          errno = 0;
+          struct dirent* entry = ::readdir(dir);
+          if (!entry) {
+            const int err = errno;
+            std::ignore = ::closedir(dir);
+            if (err != 0) return { err };
+            break;
+          }
+
+          const char* name = entry->d_name;
+          if (std::strcmp(name, ".") == 0 || std::strcmp(name, "..") == 0) continue;
+
+          if (!visitFolders && !recurseFolders && entry->d_type == DT_DIR) continue;
+
+          if (::fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            int err = errno;
+            std::ignore = ::closedir(dir);
+            return { err };
+          }
+
+          bool is_folder = S_ISDIR(st.st_mode);
+          if ((visitFolders || !is_folder) && !onFile(current.c_str(), name, &st)) {
+            std::ignore = ::closedir(dir);
+            return { ECANCELED };
+          }
+
+          if (is_folder && recurseFolders) {
+            std::basic_string<char, Traits, Allocator> child_path(current);
+            child_path.append(name);
+            child_path.push_back('/');
+            stack.push_back(std::move(child_path));
+          }
+        }
+      } catch (const std::bad_alloc&) {
+        std::ignore = ::closedir(dir);
+        return { ENOMEM };
+      } catch (...) {
+        std::ignore = ::closedir(dir);
+        return { EIO };
       }
     }
+
+    return { 0 };
   } catch (const std::bad_alloc&) {
-    error = ENOMEM;
+    return { ENOMEM };
   } catch (...) {
-    error = EIO;
+    return { EIO };
   }
-  std::ignore = ::closedir(dir);
-  return { error };
 }
 #endif
 } // namespace ufs
